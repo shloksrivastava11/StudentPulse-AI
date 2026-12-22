@@ -649,6 +649,7 @@
 
 
 
+import {McqDraft,Choices,AnswerKey} from './Mcq'
 import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { FolderOpen, FileText, Clock, Maximize } from 'lucide-react'
@@ -672,14 +673,22 @@ async function fileURL(path, type) {
   return URL.createObjectURL(blob)
 }
 
-function Publisher({ path, paper = false, refresh }) {
-  const [pdf, mode] = useState(true),
-    [busy, set] = useState(false),
+function Publisher({ path, paper = false, refresh, sources = [] }) {
+  const [kind,mode]=useState('pdf')
+  const [rows,setRows]=useState([])
+  const pdf=kind==='pdf'
+  const mcq=kind==='mcq'
+  const [busy, set] = useState(false),
     [error, warn] = useState('')
   async function publish(e) {
     e.preventDefault()
     const form = e.currentTarget,
       data = new FormData(form)
+    if(mcq){
+      if(!rows.length)return warn('Convert the PDF first.')
+      data.delete('document')
+      data.set('mcqs',JSON.stringify(rows))
+    }
     if (paper) {
       data.set(
         'start',
@@ -699,6 +708,8 @@ function Publisher({ path, paper = false, refresh }) {
     try {
       await request(path + (paper ? '/papers' : '/resources'), 'POST', data)
       form.reset()
+      setRows([])
+      mode('pdf')
       form.closest('details').open = false
       await refresh()
     } catch (e) {
@@ -717,10 +728,11 @@ function Publisher({ path, paper = false, refresh }) {
           <select
             aria-label="Test type"
             className={field}
-            value={pdf ? 'pdf' : 'short'}
-            onChange={(e) => mode(e.target.value === 'pdf')}
+            value={kind}
+            disabled={busy} onChange={(e) => {mode(e.target.value);warn('');setRows([])}}
           >
             <option value="pdf">PDF question paper · mentor graded</option>
+            <option value="mcq">PDF to MCQ · auto graded</option>
             <option value="short">Short question · auto graded</option>
           </select>
         )}
@@ -748,7 +760,8 @@ function Publisher({ path, paper = false, refresh }) {
         )}
         {paper ? (
           <>
-            {!pdf && (
+            {mcq&&<McqDraft path={path} sources={sources} rows={rows} setRows={setRows} publishing={busy}/>}
+            {kind==='short' && (
               <>
                 <textarea
                   className={field}
@@ -823,7 +836,7 @@ function Publisher({ path, paper = false, refresh }) {
             />
           </>
         )}
-        <button className={button} disabled={busy}>
+        <button className={button} disabled={busy||(mcq&&!rows.length)}>
           {busy ? 'Uploading…' : paper ? 'Publish test' : 'Save material'}
         </button>
         {error && <p role="alert">{error}</p>}
@@ -954,7 +967,7 @@ function Report({ t, base, refresh }) {
         <summary className="cursor-pointer text-violet-700">
           View question paper
         </summary>
-        {t.pages ? (
+        {t.count ? <AnswerKey rows={t.mcqs}/> : t.pages ? (
           <Preview base={base} count={t.pages} />
         ) : (
           <p>{t.question}</p>
@@ -979,11 +992,11 @@ function Report({ t, base, refresh }) {
                 View answer ·{' '}
                 {r.mark == null
                   ? 'Awaiting grade'
-                  : r.mark + '/' + (t.pages ? 100 : 1)}
+                  : r.mark + '/' + (t.count || (t.pages ? 100 : 1))}
               </summary>
-              <p className="my-3 whitespace-pre-wrap break-words">
-                {r.answer || 'No answer saved.'}
-              </p>
+              <div className="my-3 whitespace-pre-wrap break-words">
+                {t.count ? <AnswerKey rows={t.mcqs} response={r.answer}/> : r.answer || 'No answer saved.'}
+              </div>
               {t.pages > 0 && (
                 <form className="flex gap-2" onSubmit={(e) => grade(e, r)}>
                   <input
@@ -1017,7 +1030,7 @@ function Preview(props) {
     </button>
   )
 }
-export function Papers({ path, teaching, load }) {
+export function Papers({ path, teaching, load, materials }) {
   const [items, set] = useState([]),
     [error, warn] = useState(''),
     [active, open] = useState(null),
@@ -1048,6 +1061,10 @@ export function Papers({ path, teaching, load }) {
       {teaching ? (
         <Publisher
           paper
+          sources={[
+            ...materials.filter(m=>m.pdf).map(m=>({id:'material:'+m.pdf,label:'Material · '+m.title})),
+            ...items.filter(t=>t.pages).map(t=>({id:'paper:'+t.id,label:'Test · '+t.title})),
+          ]}
           path={path}
           refresh={() => Promise.all([refresh(), load()])}
         />
@@ -1071,7 +1088,7 @@ export function Papers({ path, teaching, load }) {
               {t.title}
             </h3>
             <p className="text-sm text-slate-600">
-              {t.pages ? t.pages + ' page PDF' : 'Short answer'} ·{' '}
+              {t.count ? t.count+' MCQs · '+t.count+' marks' : t.pages ? t.pages + ' page PDF' : 'Short answer'} ·{' '}
               {Math.floor(t.minutes / 60)} h {t.minutes % 60} min
             </p>
             <p className="flex items-center gap-2 text-sm">
@@ -1093,7 +1110,7 @@ export function Papers({ path, teaching, load }) {
               <b>
                 {t.mark == null
                   ? 'Submitted · awaiting marks'
-                  : 'Score · ' + t.mark + '/' + (t.pages ? 100 : 1)}
+                  : 'Score · ' + t.mark + '/' + (t.count || (t.pages ? 100 : 1))}
               </b>
             ) : early ? (
               'Scheduled'
@@ -1147,6 +1164,7 @@ function Exam({ t, base, close }) {
       if (!session) {
         const data = await request(base + '/start', 'POST')
         data.until = performance.now() + 1000 * (data.end - data.now)
+        if(data.mcqs?.length && !data.answer)data.answer='-'.repeat(data.mcqs.length)
         draft.current = last.current = data.answer
         write(data.answer)
         tick(Math.ceil(data.end - data.now))
@@ -1218,7 +1236,8 @@ function Exam({ t, base, close }) {
     return () => clearInterval(timer)
   }, [session])
   async function finish() {
-    if (!window.confirm('Submit this answer and end the test?')) return
+    const skipped=t.count ? value.split('-').length-1 : 0
+    if (!window.confirm(skipped ? skipped+' unanswered. Submit the test anyway?' : 'Submit this answer and end the test?')) return
     wait(true)
     try {
       await request(base + '/finish', 'POST', { answer: value })
@@ -1248,7 +1267,7 @@ function Exam({ t, base, close }) {
           {error}
         </p>
       )}
-      {full && session ? (
+      {full && session?.mcqs?.length ? <Choices questions={session.mcqs} value={value} status={status} busy={busy} finish={finish} onChange={next=>{draft.current=next;write(next);note('Saving…')}}/> : full && session ? (
         <div className="mx-auto grid max-w-7xl gap-5 p-5 lg:grid-cols-[3fr_2fr]">
           <section className="max-h-[48vh] overflow-auto rounded-xl bg-white lg:max-h-[80vh]">
             {t.pages ? (

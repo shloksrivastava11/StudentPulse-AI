@@ -87,7 +87,7 @@ export async function request(path, method = 'GET', body) {
     headers: isForm ? {} : { 'Content-Type': 'application/json' },
     body: isForm ? body : body && JSON.stringify(body),
     signal: AbortSignal.timeout(
-      path.startsWith('/assessment/') ||
+      path.endsWith('/mcq-draft') || path.startsWith('/assessment/') ||
       path.startsWith('/career-chat') ||
       path.startsWith('/interview')
         ? 90000

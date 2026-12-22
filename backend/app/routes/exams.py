@@ -1,4 +1,7 @@
+import json
 from io import BytesIO
+from flask import current_app
+from ..services import mcq
 from threading import Lock
 from time import time
 from urllib.parse import urlparse
@@ -76,6 +79,51 @@ def download(room_id, key):
                     headers={"Content-Disposition": "attachment; filename=material.pdf", "Cache-Control":"no-store"})
 
 
+@exams.post("/mcq-draft")
+@login_required("mentor")
+def mcq_draft(room_id):
+    rid = classroom(room_id)["_id"]
+    f = request.form
+    source, method = text(f,"source"), text(f,"method")
+    if method not in ("gemini","import") or f.get("count") not in {str(i) for i in range(1,21)}:
+        fail(400,"Choose a conversion method and 1–20 questions.")
+    count = int(f["count"])
+    if source:
+        kind, _, key = source.partition(":")
+        if kind not in ("material","paper") or not ObjectId.is_valid(key):
+            fail(400,"Invalid PDF source.")
+        collection = db().resources if kind == "material" else db().quizzes
+        item = collection.find_one({"_id":ObjectId(key),"room":rid},{"pdf":1})
+        if not item or not item.get("pdf"):
+            fail(404,"PDF not found in this classroom.")
+        raw = bytes(item["pdf"])
+    else:
+        raw, _ = upload()
+        if not raw:
+            fail(400,"Choose a PDF.")
+        raw = bytes(raw)
+    try:
+        if method == "gemini":
+            if not current_app.config.get("GEMINI_API_KEY"):
+                fail(503,"Configure GEMINI_API_KEY on the backend or import existing A–D questions.")
+            rows = mcq.generate(raw, count)
+        else:
+            pages = []
+            with pdf_lock, pdfium.PdfDocument(raw) as doc:
+                for i in range(len(doc)):
+                    page = doc[i]
+                    try:
+                        pages.append(page.get_textpage().get_text_range()[:50000])
+                    finally:
+                        page.close()
+            rows = mcq.extract("\n".join(pages), count)
+    except ValueError as exc:
+        fail(422,str(exc))
+    except pdfium.PdfiumError:
+        fail(422,"Cannot read PDF text. Try a different document.")
+    return jsonify(items=rows)
+
+
 @exams.post("/papers")
 @login_required("mentor")
 def publish_paper(room_id):
@@ -87,6 +135,17 @@ def publish_paper(room_id):
             raise ValueError()
     except (KeyError, ValueError):
         fail(400, "Choose a valid start and duration (1 minute to 24 hours).")
+    if "mcqs" in f:
+        try:
+            rows = mcq.validate(json.loads(f["mcqs"]))
+        except (ValueError, RecursionError) as exc:
+            fail(400,str(exc))
+        title = text(f,"title")[:100]
+        if not title:
+            fail(400,"Enter a test title.")
+        db().quizzes.insert_one(dict(room=rid,title=title,start=start,minutes=minutes,
+                                     pages=0,question="",mcqs=rows))
+        return jsonify(ok=True)
     raw, pages = upload()
     title = text(f, "title")[:100]
     question, answer = text(f, "question")[:500], text(f, "answer")[:150]
@@ -112,6 +171,8 @@ def finished(row):
 def result(row, test):
     if not finished(row):
         return None
+    if test.get("mcqs"):
+        return sum(a == "ABCD"[q["correct"]] for a,q in zip(row["answer"],test["mcqs"]))
     if test.get("pages"):
         return row.get("mark")
     return int(row["answer"].strip().casefold() == test["answer"].casefold())
@@ -125,11 +186,11 @@ def list_papers(room_id):
     output = []
     for test in db().quizzes.find({"room":rid}, {"pdf":0}).sort("_id",-1):
         tid = test["_id"]
-        item = dict(id=str(tid), title=test["title"], pages=test.get("pages",0),
+        item = dict(id=str(tid), title=test["title"], pages=test.get("pages",0), count=len(test.get("mcqs",[])),
                     start=test.get("start",0), minutes=test.get("minutes",60))
         query = {"test":tid}
         if teacher:
-            item.update(rows=[], question=test["question"])
+            item.update(rows=[], question=test["question"], mcqs=test.get("mcqs",[]))
         else:
             query["student"] = g.user["_id"]
         for row in db().sittings.find(query):
@@ -166,13 +227,16 @@ def attempt(room_id, tid, action):
     if not row or finished(row):
         fail(409,"Test closed. Your last saved answer is final.")
     if action == "start":
-        return jsonify(answer=row["answer"], question=test["question"], end=row["end"], now=now)
+        questions = [dict(q=x["q"],options=x["options"]) for x in test.get("mcqs",[])]
+        return jsonify(answer=row["answer"], question=test["question"], mcqs=questions, end=row["end"], now=now)
     if action in ("hidden","exit"):
         update = {"$inc":{action:1}}
     elif action in ("save","finish"):
         answer = body().get("answer")
         if not isinstance(answer,str) or len(answer)>30000:
             fail(400,"Answer limit is 30,000 characters.")
+        if test.get("mcqs") and (len(answer)!=len(test["mcqs"]) or any(a not in "ABCD-" for a in answer)):
+            fail(400,"Invalid MCQ responses.")
         update = {"$set":{"answer":answer,"submitted":action=="finish"}}
     else:
         fail(404,"Unknown action")
