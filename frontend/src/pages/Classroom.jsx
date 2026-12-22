@@ -169,11 +169,11 @@ function Room({ room, teaching, back }) {
               load={load}
             />
           )}
-          {tests && <Papers path={path} teaching={teaching} load={load} />}
+          {tests && <Papers materials={data.materials} path={path} teaching={teaching} load={load} />}
           {tab === 'Ranking' && (
             <>
               <p>
-                Total marks · PDF tests out of 100, short questions out of 1.
+                Total marks · 1 per correct MCQ, PDF tests out of 100, short questions out of 1.
                 Equal scores share a rank.
               </p>
               {!data.members.length && 'No students yet.'}

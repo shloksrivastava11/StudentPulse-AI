@@ -1,4 +1,5 @@
 """Server-only Gemini generateContent client for the student coach."""
+import base64
 import re
 
 import httpx
@@ -7,7 +8,7 @@ from flask import current_app
 BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models"
 
 
-def generate(system, turns, question):
+def generate(system, turns, question, *, pdf=None):
     """Return the final public answer and a safe failure category for the UI."""
     config = current_app.config
     model = config["GEMINI_MODEL"]
@@ -20,7 +21,13 @@ def generate(system, turns, question):
             {"role": "user", "parts": [{"text": turn["question"]}]},
             {"role": "model", "parts": [{"text": turn["reply"]}]},
         ])
-    contents.append({"role": "user", "parts": [{"text": question}]})
+    parts = [{"text": question}]
+    generation = {"maxOutputTokens": 1800}
+    if pdf is not None:
+        parts.insert(0, {"inlineData": {"mimeType":"application/pdf",
+                                        "data":base64.b64encode(pdf).decode("ascii")}})
+        generation = {"maxOutputTokens": 8192, "responseMimeType":"application/json"}
+    contents.append({"role": "user", "parts": parts})
     try:
         response = httpx.post(
             f"{BASE_URL}/{model}:generateContent",
@@ -28,7 +35,7 @@ def generate(system, turns, question):
             json={
                 "systemInstruction": {"parts": [{"text": system}]},
                 "contents": contents,
-                "generationConfig": {"maxOutputTokens": 1800},
+                "generationConfig": generation,
             },
             timeout=35, follow_redirects=False,
         )
@@ -51,7 +58,7 @@ def generate(system, turns, question):
         # Exclude model reasoning, signatures and any non-text parts from storage.
         answer = "".join(p["text"] for p in parts if not p.get("thought") and isinstance(p.get("text"), str))
         if answer.strip():
-            return answer.strip()[:4000], None
+            return (answer.strip() if pdf is not None else answer.strip()[:4000]), None
     except (httpx.HTTPError, ValueError, IndexError, KeyError, TypeError, AttributeError) as exc:
         current_app.logger.warning("Gemini unavailable (%s)", type(exc).__name__)
     return None, "unavailable"
