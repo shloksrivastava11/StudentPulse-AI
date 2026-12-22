@@ -1,19 +1,24 @@
 import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { FolderOpen, FileText, Clock, Maximize } from 'lucide-react'
-import { request } from '../services/api'
+import { apiFetch, request } from '../services/api'
 import { button } from '../components/Field'
 
 const field =
   'block w-full min-w-0 rounded-xl border border-slate-200 bg-white p-3 text-slate-900'
 const box = 'rounded-2xl border border-slate-200 p-4 space-y-3'
 const date = (t) => new Date(t * 1000).toLocaleString()
-async function fileURL(path) {
-  const res = await fetch('/api' + path, {
-    headers: { Authorization: 'Bearer ' + localStorage.getItem('token') },
-  })
-  if (!res.ok) throw Error('File unavailable. Check access or refresh.')
-  return URL.createObjectURL(await res.blob())
+async function fileURL(path, type) {
+  const res = await apiFetch(path, { cache: 'no-store', signal: AbortSignal.timeout(45000) })
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}))
+    throw Error(data.error || `File unavailable (HTTP ${res.status}). Please retry.`)
+  }
+  const blob = await res.blob()
+  if (!blob.size || blob.type.split(';')[0] !== type) {
+    throw Error('Invalid file response. Check the backend URL and try again.')
+  }
+  return URL.createObjectURL(blob)
 }
 
 function Publisher({ path, paper = false, refresh }) {
@@ -178,11 +183,14 @@ function Publisher({ path, paper = false, refresh }) {
 export function Resources({ path, items, teaching, load }) {
   const [error, warn] = useState('')
   async function download(m) {
+    warn('')
     try {
       const a = document.createElement('a')
-      a.href = await fileURL(path + '/resources/' + m.pdf)
+      a.href = await fileURL(path + '/resources/' + m.pdf, 'application/pdf')
       a.download = m.title + '.pdf'
+      document.body.appendChild(a)
       a.click()
+      a.remove()
       setTimeout(() => URL.revokeObjectURL(a.href), 30000)
     } catch (e) {
       warn(e.message)
@@ -226,6 +234,7 @@ export function Resources({ path, items, teaching, load }) {
   )
 }
 function Viewer({ base, count }) {
+  const [retry, reload] = useState(0)
   const [page, turn] = useState(0),
     [src, set] = useState(''),
     [error, warn] = useState('')
@@ -234,18 +243,18 @@ function Viewer({ base, count }) {
       url
     set('')
     warn('')
-    fileURL(base + '/page/' + page)
+    fileURL(base + '/page/' + page, 'image/jpeg')
       .then((u) => {
         url = u
         if (active) set(u)
         else URL.revokeObjectURL(u)
       })
-      .catch((e) => warn(e.message))
+      .catch((e) => { if (active) warn(e.message) })
     return () => {
       active = false
       if (url) URL.revokeObjectURL(url)
     }
-  }, [page, base])
+  }, [page, base, retry])
   return (
     <div className="min-w-0">
       <div className="sticky top-0 flex justify-between bg-white p-3 font-semibold text-violet-800">
@@ -257,14 +266,20 @@ function Viewer({ base, count }) {
           Next →
         </button>
       </div>
-      {src ? (
+      {error ? (
+        <div role="alert" className="space-y-2 p-4">
+          <p>{error}</p>
+          <button className={button} onClick={() => reload(retry + 1)}>Retry page</button>
+        </div>
+      ) : src ? (
         <img
           className="w-full"
           src={src}
+          onError={() => warn('This page could not be displayed.')}
           alt={'Question paper page ' + (page + 1)}
         />
       ) : (
-        error || 'Loading page…'
+        'Loading page…'
       )}
     </div>
   )
@@ -514,10 +529,9 @@ function Exam({ t, base, close }) {
     root.inert = true
     function log(kind) {
       if (!running.current) return
-      fetch('/api' + base + '/' + kind, {
+      apiFetch(base + '/' + kind, {
         method: 'POST',
         keepalive: true,
-        headers: { Authorization: 'Bearer ' + localStorage.getItem('token') },
       })
         .then((r) => {
           if (!r.ok) throw Error()
